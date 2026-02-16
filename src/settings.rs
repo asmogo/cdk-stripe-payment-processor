@@ -40,6 +40,8 @@ impl Default for StripeSettings {
 pub struct Config {
     #[serde(default)]
     pub stripe: StripeSettings,
+    #[serde(default = "default_server_addr")]
+    pub server_addr: String,
     pub server_port: u16,
     // TLS config for gRPC server
     pub tls_enable: bool,
@@ -57,6 +59,7 @@ impl Default for Config {
     fn default() -> Self {
         Self {
             stripe: StripeSettings::default(),
+            server_addr: default_server_addr(),
             server_port: 50051,
             tls_enable: false,
             tls_cert_path: "certs/server.crt".to_string(),
@@ -101,13 +104,17 @@ impl Config {
             cfg.stripe.webhook_secret = v;
         }
         if let Ok(v) = std::env::var("STRIPE_WEBHOOK_TOLERANCE_SECONDS") {
-            cfg.stripe.webhook_tolerance_seconds = v.parse().unwrap_or(cfg.stripe.webhook_tolerance_seconds);
+            cfg.stripe.webhook_tolerance_seconds =
+                v.parse().unwrap_or(cfg.stripe.webhook_tolerance_seconds);
         }
         if let Ok(v) = std::env::var("STRIPE_PAYMENT_TIMEOUT") {
             cfg.stripe.payment_timeout = parse_duration_env(&v, cfg.stripe.payment_timeout);
         }
         if let Ok(v) = std::env::var("SERVER_PORT") {
             cfg.server_port = v.parse().unwrap_or(cfg.server_port);
+        }
+        if let Ok(v) = std::env::var("SERVER_ADDR") {
+            cfg.server_addr = v;
         }
         if let Ok(v) = std::env::var("TLS_ENABLE") {
             cfg.tls_enable = matches!(v.as_str(), "1" | "true" | "TRUE" | "yes" | "YES");
@@ -158,6 +165,10 @@ fn default_stripe_timeout_ms() -> u64 {
 
 fn default_webhook_tolerance_seconds() -> i64 {
     300 // 5 minutes
+}
+
+fn default_server_addr() -> String {
+    "127.0.0.1".to_string()
 }
 
 fn default_payment_timeout() -> Duration {
