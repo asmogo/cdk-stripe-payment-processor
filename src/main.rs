@@ -1,45 +1,40 @@
-mod pb;
 mod server;
 mod settings;
 mod stripe;
 mod webhook_server;
 
-use crate::server::PaymentProcessorService;
+use std::{fs, path::Path};
+use std::sync::Arc;
+
 use anyhow::Result;
-use std::{fs, net::SocketAddr, path::Path};
-use tonic::transport::{Identity, Server, ServerTlsConfig};
-use tonic_reflection::server::Builder as ReflectionBuilder;
+use cdk_payment_processor::PaymentProcessorServer;
 use tracing_subscriber::EnvFilter;
+
+use crate::server::StripeBackend;
 
 #[tokio::main]
 async fn main() -> Result<()> {
-    // Logging
     tracing_subscriber::fmt()
         .with_env_filter(EnvFilter::from_default_env().add_directive("info".parse().unwrap()))
         .init();
 
-    // Load configuration from environment
     let cfg = settings::Config::from_env();
 
-    // Validate Stripe configuration
     if cfg.stripe.api_key.is_empty() {
         tracing::error!("STRIPE_API_KEY not set; exiting");
         return Ok(());
     }
     tracing::info!("Starting Stripe payment processor");
 
-    let addr: SocketAddr = format!("0.0.0.0:{}", cfg.server_port).parse()?;
-    
-    let svc = PaymentProcessorService::try_new(cfg.clone()).await?;
-    
-    // Start webhook HTTP server in background if webhook secret is configured
+    let backend = Arc::new(StripeBackend::new(cfg.clone())?);
+
     if !cfg.stripe.webhook_secret.is_empty() {
-        let webhook_port = cfg.server_port + 1; // Use next port for webhooks
-        let payment_state = svc.stripe.payment_state();
-        let payout_state = svc.stripe.payout_state();
+        let webhook_port = cfg.server_port + 1;
+        let payment_state = backend.stripe().payment_state();
+        let payout_state = backend.stripe().payout_state();
         let webhook_secret = cfg.stripe.webhook_secret.clone();
         let tolerance_seconds = cfg.stripe.webhook_tolerance_seconds;
-        
+
         tokio::spawn(async move {
             if let Err(e) = webhook_server::run_webhook_server(
                 webhook_port,
@@ -47,11 +42,13 @@ async fn main() -> Result<()> {
                 payout_state,
                 webhook_secret,
                 tolerance_seconds,
-            ).await {
+            )
+            .await
+            {
                 tracing::error!("Webhook server failed: {}", e);
             }
         });
-        
+
         tracing::info!(
             webhook_port = webhook_port,
             "Webhook HTTP server starting on port {}",
@@ -61,19 +58,25 @@ async fn main() -> Result<()> {
         tracing::warn!("Webhook secret not configured - webhook server will not start");
     }
 
-    // Enable gRPC reflection so tools like grpcurl can discover services and methods
-    let reflection_svc = ReflectionBuilder::configure()
-        .register_encoded_file_descriptor_set(pb::FILE_DESCRIPTOR_SET)
-        .build_v1()?; // use v1 to satisfy grpcurl reflection
+    tracing::info!(
+        "Starting CDK Payment Processor server on {}:{}",
+        cfg.server_addr,
+        cfg.server_port
+    );
 
-    // Build server, optionally with TLS
-    let mut builder = Server::builder()
-        .http2_keepalive_interval(Some(cfg.keep_alive_interval))
-        .http2_keepalive_timeout(Some(cfg.keep_alive_timeout))
-        .max_connection_age(cfg.max_connection_age);
+    let tls_dir = if cfg.tls_enable {
+        Some(std::path::PathBuf::from(&cfg.tls_cert_path).parent().unwrap().to_path_buf())
+    } else {
+        None
+    };
+
+    let mut server = PaymentProcessorServer::new(
+        backend,
+        &cfg.server_addr,
+        cfg.server_port,
+    )?;
 
     if cfg.tls_enable {
-        // Ensure cert files exist, generate self-signed if missing
         let cert_path = Path::new(&cfg.tls_cert_path);
         let key_path = Path::new(&cfg.tls_key_path);
         let ca_path = {
@@ -87,7 +90,8 @@ async fn main() -> Result<()> {
 
         if !cert_path.exists() || !key_path.exists() {
             tracing::warn!(
-                cert=%cert_path.display(), key=%key_path.display(),
+                cert = %cert_path.display(),
+                key = %key_path.display(),
                 "TLS enabled but certificate or key not found; generating CA and server certificate"
             );
             if let Some(parent) = cert_path.parent() {
@@ -100,7 +104,6 @@ async fn main() -> Result<()> {
                 let _ = fs::create_dir_all(parent);
             }
 
-            // Generate a simple CA certificate
             let mut ca_params = rcgen::CertificateParams::default();
             ca_params
                 .distinguished_name
@@ -113,7 +116,6 @@ async fn main() -> Result<()> {
             ];
             let ca_cert = rcgen::Certificate::from_params(ca_params).expect("generate CA cert");
 
-            // Generate a server certificate signed by the CA
             let mut server_params =
                 rcgen::CertificateParams::new(vec!["localhost".into(), "127.0.0.1".into()]);
             server_params
@@ -134,42 +136,24 @@ async fn main() -> Result<()> {
             let server_key_pem = server_cert.serialize_private_key_pem();
             let ca_cert_pem = ca_cert.serialize_pem().expect("serialize ca pem");
 
-            // Write files
             fs::write(&cert_path, server_cert_pem).expect("write server cert pem");
             fs::write(&key_path, server_key_pem).expect("write server key pem");
             fs::write(&ca_path, ca_cert_pem).expect("write ca cert pem");
         }
 
-        // Load server cert + chain (append CA so clients receive the issuer)
-        let mut chain_pem = fs::read(&cfg.tls_cert_path)?;
-        if let Ok(ca_pem) = fs::read(&ca_path) {
-            chain_pem.extend_from_slice(b"\n");
-            chain_pem.extend_from_slice(&ca_pem);
+        if let Some(tls) = tls_dir {
+            server.start(Some(tls)).await?;
+        } else {
+            server.start(None).await?;
         }
-
-        let key = fs::read(&cfg.tls_key_path)?;
-        let identity = Identity::from_pem(chain_pem, key);
-        builder = builder.tls_config(ServerTlsConfig::new().identity(identity))?;
-        tracing::info!(
-            addr=%addr,
-            cert=%cfg.tls_cert_path,
-            key=%cfg.tls_key_path,
-            ca=%ca_path.display(),
-            "Starting TLS-enabled gRPC server (with CA chain)"
-        );
     } else {
-        tracing::info!(addr=%addr, "Starting plaintext gRPC server");
+        server.start(None).await?;
     }
 
-    builder
-        .add_service(reflection_svc)
-        .add_service(
-            pb::cdk_payment_processor::cdk_payment_processor_server::CdkPaymentProcessorServer::new(
-                svc,
-            ),
-        )
-        .serve(addr)
-        .await?;
+    tokio::signal::ctrl_c().await?;
+
+    server.stop().await?;
+    tracing::info!("Server stopped gracefully");
 
     Ok(())
 }

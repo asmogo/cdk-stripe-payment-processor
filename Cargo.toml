@@ -17,7 +17,11 @@ async-trait = "0.1"
 axum = "0.7"
 base64 = "0.21"
 bytes = "1"
+cdk-common = { version = "0.15.0-rc.2", default-features = false, features = ["mint"] }
+cdk-payment-processor = { version = "0.15.0-rc.2", default-features = false }
 figment = { version = "0.10", features = ["env", "toml"] }
+futures-core = "0.3"
+futures = "0.3"
 hex = "0.4"
 hmac = "0.12"
 http = "1"
